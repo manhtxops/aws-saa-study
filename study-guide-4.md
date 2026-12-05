@@ -4,12 +4,72 @@
 
 ## AWS Application Integration
 
-> **Điểm cần nhớ:**
-> - **Amazon MQ** dùng khi migrate message broker có sẵn (MQTT, AMQP, STOMP, JMS) mà không cần rewrite code
-> - **SQS FIFO** đảm bảo thứ tự tin nhắn, hỗ trợ tối đa 3,000 msg/s với batching
-> - **SNS** dùng để decouple dịch vụ theo mô hình pub/sub và kích hoạt Lambda bất đồng bộ
-> - **SQS** là pull-based (polling), không phải push-based; dùng để loosely couple các ECS task
-> - **Kinesis Data Streams** dùng cho real-time streaming có thứ tự; **Kinesis Firehose** để load dữ liệu vào S3/Redshift
+### Điểm cần nhớ
+
+> **Bức tranh chung:** "Application integration" là cách cho các phần của hệ thống nói chuyện với nhau mà **không phụ thuộc chặt (decouple)**: bên gửi không cần biết bên nhận là ai, đang chạy hay đang sập. Đề hầu như chỉ bắt bạn phân biệt 4 kiểu: **hàng đợi** (SQS: gửi vào, bên nhận tự kéo về làm dần), **phát loa** (SNS: một tin đẩy tới nhiều nơi), **broker chuẩn công nghiệp** (Amazon MQ: mang hệ thống cũ lên mà không sửa code), và **luồng dữ liệu liên tục** (Kinesis: dữ liệu sensor, log chảy không ngừng).
+
+#### Nhóm A: Hàng đợi và pub/sub
+
+**Amazon SQS (Standard và FIFO)**
+- **Hiểu đơn giản:** Một "hộp thư chờ": producer bỏ message vào, consumer **tự đến lấy (poll)** khi rảnh, xử lý xong thì xóa. Message nằm an toàn trong queue (**durable**) kể cả khi consumer đang sập.
+- **Ví von:** Như máy lấy số ở ngân hàng: khách (message) xếp hàng, nhân viên (consumer) rảnh thì gọi số tiếp theo. Đông khách thì mở thêm quầy (thêm consumer).
+- **Cách hoạt động:** SQS là **pull-based**: queue **không tự đẩy** message tới back-end, back-end phải poll. Muốn scale EC2 theo lượng việc thì cho Auto Scaling dựa trên số message đang chờ (**backlog per instance**), không dựa trên CPU hay network.
+- **Standard vs FIFO:** Standard throughput gần như không giới hạn nhưng thứ tự chỉ "cố gắng" (best-effort) và có thể giao trùng. **FIFO** đảm bảo **đúng thứ tự, không trùng**; mặc định 300 msg/s, gửi theo **batch** (10 msg/lần gọi) thì lên **3,000 msg/s** (bật high throughput mode còn cao hơn nữa).
+- **Chọn khi đề có:** "decouple", "loosely coupled", "durable", "xử lý bất đồng bộ", "scale theo số job"; thêm "đúng thứ tự / không trùng" thì chọn **FIFO**.
+
+**Amazon SNS**
+- **Hiểu đơn giản:** "Loa phát thanh" kiểu pub/sub: publish 1 message lên **topic**, SNS **đẩy (push)** ngay tới mọi subscriber: Lambda, SQS, email, SMS, HTTP endpoint.
+- **Chọn khi đề có:** "gửi email/SMS thông báo", "fan-out 1 tin tới nhiều nơi", "EC2 gọi Lambda **bất đồng bộ** mà vẫn decouple" (EC2 chỉ publish lên topic, SNS tự gọi Lambda; EC2 không cần biết Lambda là ai).
+- **⚠️ Khác SQS:** SNS không giữ message chờ ai đến lấy; nó đẩy đi ngay, giao không được thì retry vài lần rồi bỏ (trừ khi gắn DLQ). Cần lưu việc lại để xử lý dần thì dùng SQS (hoặc SNS → SQS).
+
+**Amazon EventBridge (tên mới của CloudWatch Events)**
+- **Hiểu đơn giản:** "Tổng đài sự kiện": các dịch vụ AWS (GuardDuty, EC2, S3...) phát ra event; bạn viết **rule** lọc event (vd chỉ lấy finding mức medium/high) rồi gửi tới **target** (SNS, Lambda, SQS...).
+- **Chọn khi đề có:** "khi dịch vụ AWS X có sự kiện Y thì làm Z", "GuardDuty finding → gửi email" (rule → SNS topic có subscription email).
+- **⚠️ Bẫy:** CloudWatch **Alarm** theo dõi **metric** (con số như CPU %), không đọc được nội dung event. **CloudTrail** ghi lại **API call** ai đã gọi gì, không dùng để bắn cảnh báo về finding.
+
+#### Nhóm B: Message broker cho hệ thống có sẵn
+
+**Amazon MQ**
+- **Hiểu đơn giản:** AWS chạy hộ bạn **Apache ActiveMQ hoặc RabbitMQ**, loại broker dùng giao thức chuẩn công nghiệp: **JMS, AMQP, STOMP, MQTT, OpenWire, WebSocket** (MQTT thuộc engine ActiveMQ).
+- **Chọn khi đề có:** "đang dùng message broker on-premises", "MQTT / AMQP / JMS / ActiveMQ / RabbitMQ", "migrate **không sửa code**".
+- **⚠️ Khác SQS/SNS:** SQS/SNS dùng API riêng của AWS, app cũ phải viết lại phần messaging. Amazon MQ nói đúng "ngôn ngữ" app cũ đang dùng nên chỉ cần đổi địa chỉ kết nối.
+- **HA:** Chạy **active/standby broker trên 2 AZ**: broker chính sập thì broker standby lên thay.
+
+**Step Functions / SWF (thường là đáp án nhiễu)**
+- **Hiểu đơn giản:** Dịch vụ **điều phối workflow** (bước 1 xong thì chạy bước 2, lỗi thì retry...). SWF là bản đời cũ. Cả hai **không phải** hàng đợi hay message bus.
+- **⚠️ Bẫy:** Hay được đưa vào câu "decouple" hoặc "giữ thứ tự message" để gây nhiễu. Gặp thì loại.
+
+#### Nhóm C: Dữ liệu streaming (chảy liên tục)
+
+**Kinesis Data Streams**
+- **Hiểu đơn giản:** "Băng chuyền" nhận dữ liệu real-time khối lượng lớn (sensor IoT, clickstream, log). Dữ liệu được **giữ lại một thời gian** (mặc định 24 giờ), nhiều ứng dụng đọc cùng lúc và đọc lại (replay) được.
+- **Cách hoạt động:** Stream chia thành nhiều **shard** (làn). Mỗi record gửi kèm **partition key**; cùng partition key thì luôn vào cùng shard nên **giữ đúng thứ tự** cho key đó. Vì vậy chỉ cần lấy **ID thiết bị làm partition key**, không cần mỗi thiết bị một shard riêng.
+- **Chọn khi đề có:** "real-time / near-real time streaming", "IoT sensors", "thứ tự theo từng thiết bị", "nhiều consumer cùng đọc".
+- **⚠️ Khác SQS:** SQS là hàng đợi việc: mỗi message do một consumer xử lý rồi bị xóa. Kinesis là luồng dữ liệu: nhiều ứng dụng cùng đọc một dòng chảy, đọc lại được.
+
+**Amazon Data Firehose (tên cũ: Kinesis Data Firehose)**
+- **Hiểu đơn giản:** "Ống dẫn tự động": nhận dữ liệu streaming rồi **gom lại và đổ vào nơi lưu trữ** như S3, Redshift, OpenSearch, Splunk. Không phải viết consumer, không quản lý shard.
+- **Chọn khi đề có:** "load / deliver streaming data vào S3 hoặc Redshift", "lưu lại để phân tích sau".
+- **⚠️ Bẫy:** Firehose **không** đổ dữ liệu vào EBS hay EFS, và không phải công cụ decouple hai microservice (nó chỉ giao dữ liệu tới kho lưu trữ).
+
+**Combo Kinesis + Lambda + DynamoDB**
+- Kinesis nhận luồng → Lambda xử lý từng lô → **DynamoDB** lưu và trả về trong **mili-giây**.
+- **⚠️ Bẫy:** Đề có "millisecond responsiveness" thì chọn DynamoDB, không chọn **Redshift** (data warehouse, hợp truy vấn phân tích trên dữ liệu lớn, mất cỡ giây trở lên, không hợp đọc/ghi từng bản ghi tức thì).
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Migrate broker cũ (MQTT, AMQP, JMS, ActiveMQ), không sửa code | Amazon MQ |
+| Message broker cần HA, ít vận hành | Amazon MQ active/standby trên 2 AZ |
+| Decouple, durable, consumer tự poll | SQS Standard |
+| Message phải đúng thứ tự, không trùng | SQS FIFO |
+| Gửi email/SMS, fan-out, EC2 gọi Lambda bất đồng bộ | SNS |
+| Sự kiện từ dịch vụ AWS (GuardDuty...) → gửi thông báo | EventBridge (CloudWatch Events) rule → SNS |
+| Scale EC2 theo số job đang chờ | SQS + ASG scale theo backlog per instance |
+| Streaming real-time, giữ thứ tự theo từng thiết bị | Kinesis Data Streams (partition key = ID thiết bị) |
+| Đổ streaming data vào S3/Redshift | Data Firehose |
+| Streaming + phản hồi mili-giây | Kinesis + Lambda + DynamoDB |
 
 ---
 
@@ -38,7 +98,7 @@
 
 **Tại sao các đáp án khác sai:**
 - **A) Amazon SQS Standard queue** — Không đảm bảo thứ tự tin nhắn (best-effort ordering).
-- **B) Amazon SNS topic** — Là dịch vụ pub/sub thông báo, không đảm bảo thứ tự.
+- **B) Amazon SNS topic** — SNS topic thường (standard) không đảm bảo thứ tự, và SNS đẩy message đi ngay chứ không giữ lại cho consumer lấy dần như một hàng đợi.
 - **D) AWS Step Functions state machine** — Dùng để điều phối workflow, không phải hàng đợi tin nhắn.
 
 ---
@@ -64,12 +124,12 @@
 
 **Đáp án đúng: B) Create an Amazon CloudWatch events rule that triggers an Amazon SNS topic**
 
-> **Lý do:** Một CloudWatch Events rule có thể được thiết lập để tự động gửi email thông báo cho các findings mức Medium đến High. Tạo một SNS topic và liên kết với CloudWatch Events rule để gửi email.
+> **Lý do:** GuardDuty tự động gửi mỗi finding thành một **event** vào CloudWatch Events (nay gọi là **Amazon EventBridge**). Ta tạo một **rule** lọc các finding có severity từ medium đến high, đặt target là một **SNS topic**; email đăng ký (subscribe) vào topic đó sẽ nhận thông báo. Không phải viết code.
 
 **Tại sao các đáp án khác sai:**
-- **A) Configure an Amazon CloudWatch alarm** — CloudWatch Alarm dùng cho metrics cụ thể, không phải cho GuardDuty findings.
-- **C) CloudWatch Logs rule triggers Lambda** — Phức tạp hơn cần thiết và không phải cách tốt nhất.
-- **D) CloudTrail alarm based on GuardDuty API** — CloudTrail không trực tiếp trigger email notifications từ GuardDuty.
+- **A) Configure an Amazon CloudWatch alarm** — Alarm chỉ theo dõi một **metric** (con số) vượt ngưỡng; GuardDuty finding là **event** có nội dung (loại, severity), alarm không lọc được theo đó.
+- **C) CloudWatch Logs rule triggers Lambda** — GuardDuty không ghi finding vào CloudWatch Logs, nên không có gì để rule này bắt; kể cả làm được thì phải viết Lambda gửi mail, phức tạp hơn SNS.
+- **D) CloudTrail alarm based on GuardDuty API** — CloudTrail chỉ ghi lại các lời gọi API (ai cấu hình GuardDuty lúc nào), không chứa nội dung finding, nên không biết finding nào mức medium/high.
 
 ---
 
@@ -112,7 +172,7 @@
 > **Lý do:** SQS là dịch vụ lý tưởng để decouple ứng dụng, giảm phụ thuộc lẫn nhau qua message bus. Front-end đặt messages vào queue, back-end poll queue để lấy messages. Lưu ý: SQS là pull-based (polling), không phải push-based.
 
 **Tại sao các đáp án khác sai:**
-- **A) Kinesis Firehose** — Dùng cho streaming data, không phải decoupling giữa các microservice. Data được load thẳng vào S3/Redshift/Elasticsearch.
+- **A) Kinesis Firehose** — Dùng để đổ streaming data vào kho lưu trữ (S3, Redshift, OpenSearch...), không giao message tới một back-end ECS task, nên không phải công cụ decouple giữa các microservice.
 - **B) Kinesis Firehose với S3** — Tương tự lý do trên, phức tạp hơn cần thiết.
 - **C) SQS queue that pushes messages** — SQS là pull-based, không phải push-based. Back-end phải tự poll queue.
 
@@ -139,12 +199,12 @@
 
 **Đáp án đúng: A) Kinesis Data Streams với partition cho mỗi thiết bị + Kinesis Firehose lưu vào S3**
 
-> **Lý do:** Amazon Kinesis Data Streams lý tưởng cho streaming data real-time. KCL (Kinesis Client Library) đảm bảo tất cả records với cùng partition key được xử lý bởi cùng một processor - dùng **partition** (không phải shard) cho mỗi thiết bị để đảm bảo thứ tự. Kinesis Firehose load data vào S3 để xử lý sau.
+> **Lý do:** Đề cần 3 thứ: (1) nhận luồng dữ liệu real-time, (2) **đúng thứ tự theo từng thiết bị**, (3) lưu lại để xử lý sau. Kinesis Data Streams lo (1); dùng **ID thiết bị làm partition key** thì mọi record của cùng thiết bị luôn vào cùng một shard nên giữ đúng thứ tự (2); Kinesis (Data) Firehose đổ dữ liệu vào **S3** để phân tích sau (3).
 
 **Tại sao các đáp án khác sai:**
-- **B)** Dùng shard cho mỗi thiết bị (sai) và lưu vào EBS (không phù hợp cho analytics).
-- **C) SQS FIFO + Lambda + EFS** — SQS không thể dùng cho real-time use cases. EFS không phù hợp cho lưu trữ IoT data.
-- **D) SQS Standard** — SQS không phù hợp cho real-time và không đảm bảo thứ tự.
+- **B)** Một shard cho mỗi thiết bị là thừa: thứ tự đã được đảm bảo nhờ partition key, mỗi shard lại tốn tiền theo giờ, nhiều thiết bị thì rất đắt. Quan trọng hơn: Firehose **không** ghi được vào EBS.
+- **C) SQS FIFO + Lambda + EFS** — Phải tạo một queue cho mỗi thiết bị, khó vận hành khi số thiết bị lớn; SQS là hàng đợi việc, không phải dịch vụ chuyên cho luồng sensor liên tục như Kinesis. EFS là file system, không phải nơi lưu dữ liệu để phân tích hợp lý bằng S3.
+- **D) SQS Standard** — Standard queue **không đảm bảo thứ tự**, vi phạm yêu cầu (2).
 
 ---
 
@@ -154,23 +214,90 @@
 
 **Đáp án đúng: B) Kinesis Data Stream + Lambda + DynamoDB**
 
-> **Lý do:** Kinesis Data Stream cho phép ingest real-time data. Lambda xử lý data từ stream. DynamoDB là lựa chọn tốt nhất vì hỗ trợ near-real time performance và millisecond responsiveness.
+> **Lý do:** Có 2 yêu cầu: **ingest luồng dữ liệu lớn liên tục** và **phản hồi trong mili-giây**. Kinesis Data Streams là dịch vụ chuyên để nhận luồng streaming khối lượng lớn; Lambda đọc stream và xử lý; **DynamoDB** đọc/ghi từng bản ghi với độ trễ mili-giây ở mọi quy mô.
 
 **Tại sao các đáp án khác sai:**
-- **A) SQS + Lambda + Redshift** — SQS không cung cấp near-real time performance. Redshift không có millisecond responsiveness.
-- **C) SQS + Lambda + DynamoDB** — SQS không phù hợp cho near-real time.
-- **D) Kinesis + Lambda + Redshift** — Redshift không cung cấp millisecond responsiveness.
+- **A) SQS + Lambda + Redshift** — SQS là hàng đợi việc, không phải dịch vụ ingest streaming chuyên dụng; Redshift là data warehouse cho truy vấn phân tích lớn, không trả lời trong mili-giây.
+- **C) SQS + Lambda + DynamoDB** — Phần lưu trữ đúng, nhưng với dữ liệu sensor chảy liên tục mỗi giây, đề muốn dịch vụ streaming (Kinesis) chứ không phải hàng đợi SQS.
+- **D) Kinesis + Lambda + Redshift** — Phần ingest đúng, nhưng Redshift không đạt yêu cầu millisecond responsiveness.
 
 ---
 
 ## AWS Storage
 
-> **Điểm cần nhớ:**
-> - **S3 Standard-IA** cho data ít truy cập nhưng cần available ngay; **S3 Glacier** cho lưu trữ lâu dài giá rẻ với retrieval time 1-5 phút (Expedited)
-> - **S3 Intelligent-Tiering** khi không biết access pattern; **S3 Standard** khi data chỉ tồn tại ngắn hạn và không biết size
-> - **Versioning + MFA Delete** bảo vệ khỏi xóa nhầm; dữ liệu vẫn accessible và user vẫn có thể xóa có chủ đích
-> - **Storage Gateway File Gateway** thay thế NFS; **Volume Gateway** thay thế block storage (iSCSI); cả hai hỗ trợ local caching
-> - **AWS DataSync** tự động hóa migration từ NFS/SMB on-premises lên S3/EFS qua Direct Connect
+### Điểm cần nhớ
+
+> **Bức tranh chung:** S3 có nhiều "hạng phòng" (**storage class**): càng ít truy cập thì giá lưu càng rẻ, đổi lại **mỗi lần lấy ra phải trả phí (retrieval fee)**, có thể phải chờ lâu hơn, và có **thời gian lưu tối thiểu** (xóa sớm vẫn bị tính đủ số ngày đó). Câu hỏi storage thường xoay quanh 3 chuyện: (1) chọn class nào cho rẻ, (2) chống xóa nhầm thế nào, (3) nối kho dữ liệu on-premises với AWS ra sao.
+
+#### Nhóm A: Chọn S3 storage class cho rẻ
+
+**S3 Standard**
+- **Hiểu đơn giản:** Hạng mặc định, đọc ngay lập tức, **không phí retrieval, không thời gian lưu tối thiểu**.
+- **Chọn khi đề có:** dữ liệu truy cập thường xuyên, hoặc dữ liệu **chỉ sống rất ngắn** (vài giờ, 1 ngày) và không biết trước kích thước.
+- **⚠️ Bẫy:** Dữ liệu chỉ giữ 24 giờ mà chọn IA/Glacier thì vẫn bị tính đủ 30/90/180 ngày tối thiểu, thành ra đắt hơn Standard.
+
+**S3 Standard-IA và S3 One Zone-IA**
+- **Hiểu đơn giản:** IA = Infrequent Access. Giá lưu rẻ hơn Standard nhưng **mỗi GB đọc ra mất phí**, lưu tối thiểu **30 ngày**. Vẫn đọc được **ngay lập tức** (mili-giây).
+- **Chọn khi đề có:** "ít truy cập nhưng khi cần phải có ngay".
+- **One Zone-IA:** rẻ hơn nữa vì chỉ lưu ở **1 AZ**; AZ đó gặp sự cố lớn là **mất dữ liệu**. Chỉ dùng cho dữ liệu tạo lại được (bản copy, thumbnail), không dùng cho dữ liệu quan trọng.
+
+**S3 Glacier (3 loại)**
+- **Hiểu đơn giản:** "Kho lưu trữ dài hạn", giá lưu rất rẻ cho dữ liệu hiếm khi đọc:
+  - **Glacier Instant Retrieval:** đọc trong mili-giây, lưu tối thiểu 90 ngày.
+  - **Glacier Flexible Retrieval** (tên cũ "S3 Glacier"): lấy ra mất từ vài phút đến vài giờ; kiểu **Expedited chỉ 1-5 phút**; tối thiểu 90 ngày.
+  - **Glacier Deep Archive:** rẻ nhất, lấy ra mất **hàng giờ** (khoảng 12 giờ trở lên); tối thiểu 180 ngày.
+- **Chọn khi đề có:** "lưu nhiều năm / compliance / archive", "chấp nhận chờ vài phút hoặc vài giờ khi lấy ra".
+- **Mẹo nhớ:** Đề nói "phải lấy được trong 10 phút" → Glacier Flexible Retrieval với **Expedited** (1-5 phút) vẫn đạt, và rẻ hơn nhiều so với để ở Standard-IA.
+
+**S3 Intelligent-Tiering**
+- **Hiểu đơn giản:** S3 **tự theo dõi** từng object, object nào lâu không ai đọc thì tự chuyển xuống tầng rẻ, có người đọc lại thì tự đưa lên. **Không phí retrieval**, chỉ có **phí monitoring nhỏ cho mỗi object**.
+- **Chọn khi đề có:** "**không biết** hoặc **thay đổi thất thường** access pattern" + "tối ưu chi phí".
+- **⚠️ Bẫy:** Dữ liệu chỉ sống 24 giờ thì không kịp được chuyển tầng, chỉ tốn thêm phí monitoring, nên chọn Standard.
+
+**Lifecycle policy**
+- **Hiểu đơn giản:** Luật tự động "sau N ngày thì chuyển sang class khác, hoặc xóa". Đây là cách làm chuỗi kiểu "Standard-IA 3 tháng → Glacier".
+- **⚠️ Bẫy:** Lifecycle chỉ quản lý vòng đời, **không chống xóa nhầm**.
+
+#### Nhóm B: Chống xóa nhầm
+
+**S3 Versioning**
+- **Hiểu đơn giản:** Mỗi lần ghi đè hay xóa, S3 **giữ lại bản cũ** (version). Lệnh xóa thông thường chỉ gắn một **delete marker** (giống bỏ vào thùng rác), bản cũ vẫn khôi phục được.
+- **Chọn khi đề có:** "giữ mọi phiên bản", "khôi phục khi bị ghi đè hoặc xóa nhầm".
+
+**MFA Delete**
+- **Hiểu đơn giản:** Bật thêm trên bucket đã có versioning: muốn **xóa vĩnh viễn một version** hoặc **tắt versioning** thì bắt buộc nhập mã từ thiết bị MFA.
+- **Ví von:** Két sắt cần 2 chìa: có quyền (IAM) thôi chưa đủ, phải có thêm thiết bị MFA trong tay. Xóa nhầm thì bị chặn, cố ý xóa (có MFA) thì vẫn được.
+- **Chọn khi đề có:** "chống xóa nhầm" + "dữ liệu vẫn truy cập được" + "user vẫn xóa được khi thật sự muốn" → **Versioning + MFA Delete**.
+- **⚠️ Bẫy:** Encryption (SSE-S3, default encryption) chỉ chống **đọc trộm**, không chống xóa. Read-only permission chặn luôn cả upload/sửa nên vi phạm yêu cầu.
+
+#### Nhóm C: Nối storage on-premises với AWS
+
+**AWS Storage Gateway**
+- **Hiểu đơn giản:** Một máy ảo (VM) đặt **ngay tại data center của bạn**, giả làm ổ đĩa hoặc thư mục chia sẻ quen thuộc, nhưng dữ liệu thật được cất trên AWS. Dữ liệu hay dùng được **cache tại chỗ** nên đọc nhanh. App **không phải sửa gì**.
+- **Chọn kiểu theo giao thức app đang dùng:**
+  - **File Gateway:** giao thức **NFS / SMB** (thư mục chia sẻ) → file lưu thành object trong S3.
+  - **Volume Gateway:** giao thức **iSCSI** (ổ đĩa dạng **block**) → dữ liệu lưu trên AWS, backup dạng EBS snapshot.
+  - **Tape Gateway:** giả lập thư viện băng từ cho phần mềm backup cũ.
+- **Chọn khi đề có:** "hybrid", "local caching", "không sửa app"; "NFS" → File Gateway, "block storage" → Volume Gateway.
+
+**AWS DataSync**
+- **Hiểu đơn giản:** Dịch vụ **chép dữ liệu online** tự động từ file server on-premises (NFS, SMB...) lên S3, EFS, FSx. Cài một **agent** on-premises, đặt lịch chạy; DataSync tự tối ưu băng thông và kiểm tra dữ liệu chép đúng.
+- **Chọn khi đề có:** "migrate / sync / backup định kỳ file từ NFS hoặc SMB lên S3", "qua Direct Connect hoặc internet", "tự động, có lịch".
+- **⚠️ Khác Storage Gateway:** DataSync là **công cụ chuyển dữ liệu** (chạy job copy). Storage Gateway là **ổ đĩa dùng hằng ngày** có cache tại chỗ.
+- **⚠️ Bẫy:** Direct Connect chỉ là **đường truyền**, tự nó không copy hay lập lịch gì. AWS Glue là ETL (biến đổi dữ liệu), không phải công cụ chép file.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Ít truy cập nhưng cần có ngay | S3 Standard-IA |
+| Lưu nhiều năm, chờ vài phút được | S3 Glacier Flexible Retrieval (Expedited 1-5 phút) |
+| Không biết access pattern, muốn rẻ | S3 Intelligent-Tiering |
+| Dữ liệu chỉ giữ vài giờ/1 ngày | S3 Standard |
+| Chống xóa nhầm, giữ mọi phiên bản, vẫn xóa được khi cần | Versioning + MFA Delete |
+| On-prem dùng NFS, cần cache tại chỗ, không sửa app | Storage Gateway File Gateway |
+| On-prem dùng block storage (iSCSI), cần cache tại chỗ | Storage Gateway Volume Gateway |
+| Copy/sync định kỳ file NFS/SMB lên S3 | AWS DataSync |
 
 ---
 
@@ -195,7 +322,7 @@
 
 **Đáp án đúng: A) Enable versioning + B) Enable MFA Delete**
 
-> **Lý do:** Versioning giữ lại bản sao của tất cả phiên bản (không mất data khi xóa nhầm). MFA Delete yêu cầu xác thực đa yếu tố trước khi xóa object trong bucket có versioning, ngăn xóa nhầm nhưng vẫn cho phép user xóa có chủ đích khi có MFA device.
+> **Lý do:** Versioning giữ lại mọi phiên bản: xóa nhầm thì S3 chỉ gắn delete marker, bản cũ vẫn khôi phục được, nên dữ liệu vẫn accessible. MFA Delete bắt buộc nhập mã MFA khi **xóa vĩnh viễn một version** (hoặc tắt versioning), nên không ai lỡ tay xóa hẳn được, nhưng người thật sự muốn xóa (có thiết bị MFA) vẫn xóa được.
 
 **Tại sao các đáp án khác sai:**
 - **C) Bucket policy** — Policy có thể kiểm soát quyền nhưng không ngăn admin xóa nhầm và không lưu lịch sử phiên bản.
@@ -214,7 +341,7 @@
 
 **Tại sao các đáp án khác sai:**
 - **A) Set read-only permissions** — Sẽ ngăn cả việc upload và chỉnh sửa tài liệu, vi phạm yêu cầu.
-- **C) Attach IAM policy** — Không trực tiếp giải quyết vấn đề bảo vệ khỏi xóa nhầm.
+- **C) Attach IAM policy** — IAM policy chỉ cho phép hoặc cấm hẳn hành động xóa: cấm thì user không xóa được gì, cho phép thì vẫn xóa nhầm được; và nó không giữ lại các phiên bản cũ.
 - **E) SSE-S3 encryption** — Bảo vệ encryption at rest, không ngăn deletion.
 
 ---
@@ -228,9 +355,9 @@
 > **Lý do:** File Gateway thay thế NFS (dùng giao thức NFS) với local caching. Volume Gateway thay thế block storage (mount qua iSCSI) với local caching. Cả hai không yêu cầu thay đổi ứng dụng.
 
 **Tại sao các đáp án khác sai:**
-- **B) Mount S3 buckets using NFS** — S3 không hỗ trợ mount trực tiếp qua NFS command chuẩn.
-- **C) FSx for Windows via iSCSI over Direct Connect** — FSx for Windows không hỗ trợ iSCSI; Direct Connect tốn chi phí cao.
-- **E) Amazon EFS** — EFS là cloud-only, không hỗ trợ local caching on-premises.
+- **B) Mount S3 buckets using NFS** — S3 là object storage, không mount trực tiếp bằng lệnh NFS chuẩn được, và không có cache tại chỗ (muốn dùng S3 qua NFS thì phải đi qua File Gateway).
+- **C) FSx for Windows via iSCSI over Direct Connect** — FSx for Windows File Server là file share dùng giao thức SMB, không cung cấp ổ đĩa iSCSI; cũng không có local caching.
+- **E) Amazon EFS** — EFS có thể mount từ on-premises qua Direct Connect/VPN, nhưng không có cache tại chỗ, và chỉ là file storage (NFS), không thay được phần block storage.
 
 ---
 
@@ -273,21 +400,109 @@
 > **Lý do:** S3 Intelligent-Tiering tự động di chuyển data đến tier cost-effective nhất mà không ảnh hưởng performance. Khi access pattern không xác định được, Intelligent-Tiering là lựa chọn tối ưu vì tự động tối ưu chi phí.
 
 **Tại sao các đáp án khác sai:**
-- **A) S3 Glacier** — Chỉ phù hợp khi biết data ít hoặc không được truy cập. Nếu thực ra được truy cập thường xuyên thì retrieval fee sẽ đắt.
-- **C) S3 Standard-IA** — Phù hợp khi biết data ít được truy cập. Nếu access pattern không rõ, có thể bị retrieval fee cao.
-- **D) S3 One Zone-IA** — Chỉ lưu ở 1 AZ (kém durability), không phù hợp cho data quan trọng.
+- **A) S3 Glacier** — Chỉ hợp khi biết chắc dữ liệu hầu như không được đọc. Nếu thực tế log được đọc thường xuyên thì phí retrieval cao và phải chờ mới lấy được.
+- **C) S3 Standard-IA** — Hợp khi biết chắc dữ liệu ít được đọc. Access pattern không rõ mà log lại được đọc nhiều thì phí retrieval sẽ đội chi phí lên.
+- **D) S3 One Zone-IA** — Cùng vấn đề phí retrieval như Standard-IA, thêm nữa chỉ lưu ở 1 AZ: AZ đó gặp sự cố lớn là mất dữ liệu.
 
 ---
 
 ## AWS Compute
 
-> **Điểm cần nhớ:**
-> - **AWS Batch multi-node** dùng cho HPC workloads dùng MPI protocol
-> - **Hibernate** lưu RAM vào EBS; **Stop** mất RAM; **Terminate** mất instance
-> - **On-demand Capacity Reservations** cho dev environment ngắt quãng; **Reserved Instances** cho production 24/7
-> - **Elastic Fabric Adapter (EFA)** cho tightly-coupled HPC/MPI; **ENA** cho enhanced networking thông thường
-> - **ECS IAM Roles for Tasks** dùng tham số `taskRoleArn` để gán quyền cụ thể cho task
-> - **EC2 Detailed Monitoring** cho CloudWatch metrics với granularity 1 phút (mặc định là 5 phút)
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Câu hỏi compute thường hỏi một trong 4 chuyện: (1) chạy bài toán tính toán lớn (**HPC**) thế nào, (2) **mua EC2 kiểu gì cho rẻ** mà vẫn đủ máy, (3) giữ app **sống khi có sự cố** (HA, DR, tắt/bật máy), (4) dùng **serverless và edge** (Lambda, CloudFront Functions...) để khỏi quản lý server. Mấu chốt là đọc kỹ ràng buộc: "không được gián đoạn", "đảm bảo capacity", "ít vận hành", "low latency toàn cầu".
+
+#### Nhóm A: HPC (tính toán hiệu năng cao)
+
+**AWS Batch multi-node parallel jobs**
+- **Hiểu đơn giản:** AWS Batch là dịch vụ **tự lo hàng đợi job và tự bật/tắt EC2** để chạy job. Kiểu **multi-node parallel** cho **một job chạy trải trên nhiều EC2 cùng lúc**, các node nói chuyện với nhau qua mạng (vd bằng **MPI**: Message Passing Interface, thư viện để các máy trong cụm HPC trao đổi dữ liệu).
+- **Chọn khi đề có:** "HPC", "MPI", "nhiều node", "**managed / service-managed**, ít vận hành".
+- **⚠️ Bẫy:** EC2 Auto Scaling hay CloudFormation + placement group cũng dựng được cụm máy, nhưng bạn phải tự lo lập lịch và chạy job, không phải "managed".
+
+**Elastic Fabric Adapter (EFA)**
+- **Hiểu đơn giản:** Card mạng đặc biệt cho HPC: là **ENA cộng thêm khả năng "OS-bypass"**, cho app MPI nói chuyện **thẳng với card mạng**, bỏ qua tầng xử lý mạng của hệ điều hành → độ trễ giữa các node thấp và ổn định hơn nhiều.
+- **Chọn khi đề có:** "**tightly-coupled** HPC" (các node phải trao đổi dữ liệu liên tục với nhau), "MPI", "latency giữa các node cực thấp".
+- **Mẹo phân biệt:** **ENI** = card mạng ảo cơ bản, máy nào cũng có · **ENA** = enhanced networking, băng thông cao, dùng chung · **EFA** = ENA + OS-bypass cho HPC/ML · **Elastic IP** = chỉ là địa chỉ IP public tĩnh, không phải card mạng.
+
+#### Nhóm B: Mua EC2 kiểu gì cho rẻ
+
+**Các kiểu mua EC2**
+- **On-Demand:** trả theo giây/giờ, không cam kết, không bị thu hồi. Hợp với việc **ngắn, thỉnh thoảng, không được gián đoạn** (vd job 25 giờ mỗi quý).
+- **Reserved Instances (RI) / Savings Plans:** **cam kết 1 hoặc 3 năm** để được giảm giá lớn (RI tới khoảng 72%). Chỉ đáng khi máy chạy **gần như liên tục** (production 24/7).
+- **Spot:** rẻ nhất (dùng máy thừa của AWS) nhưng AWS có thể **thu hồi với 2 phút báo trước**. Loại ngay nếu đề có "không được interrupt" hoặc "phải đảm bảo capacity".
+- **Dedicated Host / Dedicated Instance:** máy vật lý riêng, đắt; chỉ chọn khi đề nói về **license theo socket/core** hoặc yêu cầu tuân thủ phần cứng riêng.
+
+**On-Demand Capacity Reservations (ODCR)**
+- **Hiểu đơn giản:** "Giữ chỗ" một số EC2 loại X ở một AZ cụ thể, đảm bảo **lúc cần là có máy**. **Không cam kết thời hạn**: tạo và hủy lúc nào cũng được.
+- **Cách hoạt động:** Trong lúc reservation còn tồn tại, bạn trả giá On-Demand dù có chạy máy hay không. Muốn rẻ hơn thì **kết hợp Savings Plans** (hoặc Regional RI): mức giảm giá áp lên phần capacity đã giữ.
+- **Chọn khi đề có:** "**đảm bảo capacity**" (traffic tăng đột biến có thể đoán trước, môi trường dev chạy theo giờ hành chính) mà **không muốn cam kết dài hạn**.
+
+#### Nhóm C: Vòng đời instance, HA và DR
+
+**Hibernate vs Stop vs Terminate**
+- **Hibernate:** OS "ngủ đông": **nội dung RAM được ghi xuống EBS root volume**, lúc bật lại thì nạp RAM lên, process chạy tiếp như chưa tắt. Điều kiện: phải bật hibernation lúc launch, root volume là EBS và được mã hóa.
+- **Stop:** tắt máy như shutdown bình thường: **mất RAM**, EBS còn nguyên, không tính tiền compute (vẫn tính tiền EBS).
+- **Terminate:** **xóa hẳn** instance, không khôi phục được (root EBS mặc định bị xóa theo).
+- **Mẹo nhớ:** Đề có "giữ nội dung **RAM / in-memory**" khi tắt máy → Hibernate.
+
+**HA cho app chạy trong 1 AZ**
+- Web tier: **Auto Scaling group trải trên nhiều AZ + load balancer** (ALB cho HTTP, **NLB cho Layer 4 TCP/UDP** như game). ASG tự thay máy hỏng và thêm/bớt máy theo tải nên vừa HA vừa tiết kiệm.
+- Database tier: chuyển từ DB tự cài trên EC2 sang **RDS Multi-AZ** (AWS tự giữ một bản standby ở AZ khác và tự failover).
+- **⚠️ Bẫy:** Mọi đáp án "thêm máy / thêm subnet nhưng **vẫn trong 1 AZ**" đều không phải HA.
+
+**DR sang Region khác bằng AMI**
+- **AMI** = "ảnh chụp" đầy đủ của một EC2 (OS + cấu hình + dữ liệu đĩa) dùng để launch máy mới. AMI **copy được sang Region khác** → khi có thảm họa thì launch EC2 từ AMI ở Region thứ hai.
+- **⚠️ Bẫy:** Không có thao tác "copy EBS volume vào S3 bucket" (snapshot được AWS lưu ngầm, bạn không thao tác như file trong bucket).
+
+**EC2 Detailed Monitoring**
+- Mặc định (**basic monitoring**) EC2 gửi metric lên CloudWatch **mỗi 5 phút**, miễn phí. Bật **detailed monitoring** (có phí) thì **mỗi 1 phút**.
+- **Chọn khi đề có:** "granularity 1 phút". **⚠️ Bẫy:** CloudTrail ghi API call, không phải metric hiệu năng.
+
+#### Nhóm D: Serverless, container và edge
+
+**Lưu credentials cho Lambda: Parameter Store / Secrets Manager**
+- **Hiểu đơn giản:** Cất mật khẩu DB vào **SSM Parameter Store** (kiểu SecureString, được mã hóa bằng KMS) hoặc **Secrets Manager**; code Lambda gọi API để đọc lúc chạy, **execution role** của Lambda được cấp quyền đọc giá trị đó. Mật khẩu không nằm trong code.
+- **⚠️ Khác KMS:** KMS chỉ giữ **khóa mã hóa**, không phải nơi cất giá trị mật khẩu. **Mẹo nhớ:** Đề nhắc "**tự động rotate** password" → Secrets Manager.
+
+**ECS task role (`taskRoleArn`)**
+- **Hiểu đơn giản:** Gắn một **IAM role riêng cho từng task** (khai báo trong task definition qua `taskRoleArn`); code trong container dùng quyền của role đó. Task khác trên cùng máy không có quyền này → đúng least privilege.
+- **⚠️ Bẫy:** **Container instance role** (role của EC2) thì mọi task trên máy đều dùng chung. **Task execution role** là quyền cho ECS agent (kéo image từ ECR, ghi log), không phải quyền cho code của bạn.
+
+**S3 Object Lambda**
+- **Hiểu đơn giản:** Chèn một Lambda vào giữa lệnh **GET** tới S3: app đọc qua một **Object Lambda Access Point**, Lambda sửa dữ liệu (resize ảnh, che thông tin nhạy cảm...) rồi mới trả về. File gốc không đổi.
+- **⚠️ Khác S3 Event Notifications:** Event Notifications chạy Lambda khi object được **tạo/xóa** (upload), không chạy khi có người **đọc**.
+
+**CloudFront Functions vs Lambda@Edge**
+- **CloudFront Functions:** đoạn JavaScript **rất nhẹ** chạy ở **mọi edge location**, thời gian chạy dưới 1 mili-giây, giá mỗi request khoảng **1/6 Lambda@Edge**. Hợp với logic đơn giản trên **mỗi request**: rewrite/redirect URL theo quốc gia, sửa header, kiểm tra token.
+- **Lambda@Edge:** mạnh hơn (Node.js/Python, gọi mạng được, chạy lâu hơn) nhưng đắt và chậm hơn.
+- **Mẹo nhớ:** "Extremely low latency + low cost + logic đơn giản mỗi request" → CloudFront Functions.
+
+**AWS Compute Optimizer**
+- **Hiểu đơn giản:** Dùng machine learning đọc lịch sử sử dụng (CloudWatch metrics) để gợi ý **cấu hình vừa đủ** (rightsizing) cho EC2, Auto Scaling group, EBS, Lambda...: máy nào thừa sức, nên hạ xuống loại nào.
+- **⚠️ Khác:** **Cost Explorer** cho biết **tiền đã tiêu ở đâu** (theo service, tag, tháng). **Trusted Advisor** kiểm tra best practice chung (chi phí, bảo mật, giới hạn service). **Cost and Usage Report** là file dữ liệu chi tiêu thô.
+
+**Serverless rẻ nhất cho tải không đều**
+- **Lambda + S3 + CloudFront** (và API Gateway): chỉ trả tiền khi có request. **EC2 và ELB** tính tiền theo giờ kể cả khi không ai dùng.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| HPC, MPI, nhiều node, managed | AWS Batch multi-node parallel jobs |
+| Tightly-coupled HPC, chọn network adapter | Elastic Fabric Adapter (EFA) |
+| Job ngắn, thỉnh thoảng, không được gián đoạn | On-Demand |
+| Production chạy 24/7 | Reserved Instances / Savings Plans |
+| Đảm bảo capacity, không cam kết dài hạn | On-Demand Capacity Reservations (+ Savings Plans để giảm giá) |
+| Chịu được gián đoạn, cần rẻ nhất | Spot |
+| Tắt máy mà giữ nội dung RAM | Hibernate |
+| Game Layer 4, cần HA | NLB + Auto Scaling group nhiều AZ |
+| DR sang Region khác cho EC2 | Copy AMI sang Region 2 → launch từ AMI |
+| Metric EC2 mỗi 1 phút | Detailed monitoring |
+| Lambda cần mật khẩu DB không nằm trong code | Parameter Store / Secrets Manager + execution role |
+| Quyền AWS chỉ cho một ECS task | IAM role qua `taskRoleArn` |
+| Sửa dữ liệu S3 khi GET | S3 Object Lambda |
+| Logic nhẹ mỗi request ở edge, rẻ, nhanh | CloudFront Functions |
+| Gợi ý rightsizing để giảm chi phí compute | AWS Compute Optimizer |
 
 ---
 
@@ -312,11 +527,11 @@
 
 **Đáp án đúng: B) Systems Manager Parameter Store + cập nhật function code và execution role**
 
-> **Lý do:** AWS Systems Manager Parameter Store cung cấp secure hierarchical storage cho configuration data và secrets management. Lambda có thể đọc credentials từ Parameter Store khi cần, không lưu trong code.
+> **Lý do:** Yêu cầu là "credentials không nằm trong code". Cất username/password vào **Parameter Store** (kiểu SecureString, mã hóa bằng KMS); sửa code Lambda để **gọi API đọc parameter lúc chạy**, và cấp cho **execution role** của Lambda quyền đọc parameter đó. Code chỉ chứa tên parameter, không chứa mật khẩu. (Secrets Manager cũng làm được và còn tự rotate mật khẩu, nhưng không có trong đáp án.)
 
 **Tại sao các đáp án khác sai:**
-- **A) AWS KMS + environment variables trỏ đến KMS** — KMS dùng để mã hóa, không lưu trữ credentials. Credentials vẫn cần được lưu đâu đó.
-- **C) AWSAuthenticationPlugin + IAM user** — Đây là phương pháp cho RDS IAM authentication, nhưng không áp dụng trực tiếp cho Aurora MySQL với Lambda theo cách này.
+- **A) AWS KMS + environment variables trỏ đến KMS** — KMS chỉ giữ **khóa mã hóa**, không phải nơi cất giá trị mật khẩu, nên "trỏ tới KMS" không lấy ra được credentials.
+- **C) AWSAuthenticationPlugin + IAM user** — AWSAuthenticationPlugin là cơ chế IAM database authentication (Aurora MySQL có hỗ trợ), nhưng đáp án gắn nó với một **IAM user**, trong khi Lambda chạy bằng **execution role**, không đăng nhập bằng IAM user. Cách này không khớp với Lambda.
 - **D) IAM policy lưu credentials** — IAM policies không lưu trữ credentials như passwords.
 
 ---
@@ -347,7 +562,7 @@
 **Tại sao các đáp án khác sai:**
 - **A) AWS Trusted Advisor** — Cung cấp recommendations chung, không chuyên sâu về compute optimization như Compute Optimizer.
 - **B) Cost and Usage Reports** — Báo cáo chi tiêu, không cung cấp recommendations tối ưu resource.
-- **D) AWS Cost Explorer** — Visualize và hiểu chi phí, nhưng không cung cấp ML-powered recommendations như Compute Optimizer.
+- **D) AWS Cost Explorer** — Cho biết tiền **đã tiêu** ở đâu (theo service, tag, thời gian) và dự báo chi phí; nó có gợi ý rightsizing cho EC2 nhưng hẹp hơn, còn Compute Optimizer phân tích sâu metrics sử dụng của nhiều loại tài nguyên compute để chỉ ra chính xác nên cắt ở đâu.
 
 ---
 
@@ -372,7 +587,7 @@
 
 **Đáp án đúng: A) Capacity reservations với savings plans**
 
-> **Lý do:** On-Demand Capacity Reservations đảm bảo compute capacity có sẵn trong AZ cụ thể khi cần. Kết hợp với Savings Plans giúp giảm chi phí. Phù hợp cho workload có surge có thể đoán trước.
+> **Lý do:** Đề có 2 yêu cầu: **chắc chắn có máy** lúc traffic tăng và **giảm chi phí**. On-Demand Capacity Reservations giữ sẵn số EC2 cần thiết trong AZ cụ thể (yêu cầu 1), không cam kết dài hạn. Bản thân reservation tính giá On-Demand, nên kết hợp **Savings Plans** để mức giảm giá áp lên phần capacity đó (yêu cầu 2).
 
 **Tại sao các đáp án khác sai:**
 - **B) Spot + On-Demand** — Spot instances có thể bị interrupt, không đảm bảo capacity cho surge traffic quan trọng.
@@ -408,7 +623,6 @@
 - **A) Auto Scaling trong 1 AZ** — Không cung cấp HA vì vẫn trong 1 AZ.
 - **B) Nhiều instances nhỏ hơn** — Không giải quyết vấn đề HA.
 - **D) Application Load Balancer** — ALB hoạt động ở Layer 7 (HTTP/HTTPS), không phù hợp cho Layer 4.
-- **E đã chọn** — Auto Scaling group đa AZ là câu trả lời đúng.
 
 ---
 
@@ -433,10 +647,10 @@
 
 **Đáp án đúng: C) On-demand Capacity Reservations cho dev + D) Reserved Instances cho production**
 
-> **Lý do:** Capacity Reservations không có commitment, tạo và hủy linh hoạt - đảm bảo capacity có sẵn cho dev environment. Reserved Instances phù hợp cho production chạy liên tục 24/7 - tiết kiệm đáng kể (lên đến 72% so với On-Demand).
+> **Lý do:** Dev chỉ chạy giờ hành chính nên không đáng cam kết dài hạn, nhưng vẫn cần **đảm bảo có máy**: Capacity Reservations không có commitment, tạo khi cần và hủy khi xong, giữ chắc capacity. Production chạy liên tục 24/7 nên cam kết **Reserved Instances** là rẻ nhất (giảm tới khoảng 72% so với On-Demand).
 
 **Tại sao các đáp án khác sai:**
-- **A) Spot cho dev** — Spot có thể bị interrupt, không phù hợp cho dev environment cần ổn định.
+- **A) Spot cho dev** — Spot có thể bị AWS thu hồi bất cứ lúc nào, nên không **đảm bảo capacity** như đề yêu cầu.
 - **B) Reserved cho dev** — Reserved cần commit 1-3 năm, không linh hoạt cho dev environment chỉ chạy ngắt quãng.
 - **E) On-Demand cho production** — Không tối ưu chi phí cho workload 24/7.
 
@@ -448,7 +662,7 @@
 
 **Đáp án đúng: C) Elastic Fabric Adapter (EFA)**
 
-> **Lý do:** EFA là ENA với các khả năng bổ sung. EFA cho phép áp dụng scale và elasticity của AWS Cloud cho tightly-coupled HPC apps. Lý tưởng cho tightly-coupled apps vì sử dụng MPI (Message Passing Interface).
+> **Lý do:** "Tightly-coupled" nghĩa là các node phải trao đổi dữ liệu với nhau liên tục (thường qua MPI), nên độ trễ mạng giữa các node quyết định tốc độ cả cụm. EFA là ENA cộng thêm khả năng **OS-bypass**: app MPI nói chuyện thẳng với card mạng, bỏ qua tầng mạng của hệ điều hành, cho độ trễ thấp và ổn định mà HPC cần.
 
 **Tại sao các đáp án khác sai:**
 - **A) Elastic Network Interface (ENI)** — Loại adapter cơ bản, không có tính năng HPC.
@@ -463,7 +677,7 @@
 
 **Đáp án đúng: B) IAM policy + gán cho task qua taskRoleArn parameter**
 
-> **Lý do:** Để gán quyền cho task cụ thể trên ECS, dùng IAM Roles for Tasks. Permissions policy áp dụng cho task khi tạo task definition hoặc qua IAM task role override dùng AWS CLI/SDKs. Tham số `taskRoleArn` được dùng để chỉ định policy.
+> **Lý do:** Yêu cầu là chỉ **một task** được ghi DynamoDB. Dùng **IAM Roles for Tasks**: tạo IAM role chứa policy cho phép ghi DynamoDB, rồi khai báo ARN của **role** đó trong tham số `taskRoleArn` của task definition (hoặc override khi chạy task bằng CLI/SDK). Chỉ container của task đó nhận được quyền, các task khác trên cùng EC2 thì không.
 
 **Tại sao các đáp án khác sai:**
 - **A) Attach policy cho container instance** — Quyền sẽ áp dụng cho tất cả tasks trên instance, vi phạm nguyên tắc least privilege.
@@ -534,13 +748,68 @@
 
 ## AWS Database
 
-> **Điểm cần nhớ:**
-> - **DynamoDB Streams** capture time-ordered sequence of item-level modifications, lưu 24 giờ
-> - **Gateway VPC Endpoint** cho DynamoDB và S3 (route table); **Interface VPC Endpoint** cho các service khác (ENI)
-> - **Amazon Keyspaces** là managed Cassandra-compatible service (migrate Cassandra không cần schema conversion)
-> - **Redis AUTH command** để yêu cầu password cho ElastiCache Redis
-> - **RDS Read Replica** có thể tạo dạng Multi-AZ để vừa scale reads vừa HA
-> - Không thể tạo encrypted Read Replica từ unencrypted master; phải snapshot -> encrypt -> new master -> read replica
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Đề database thường đưa một "đặc điểm dữ liệu" rồi bắt chọn đúng loại DB: **key-value, phản hồi mili-giây, tải thất thường** → DynamoDB; **quan hệ (SQL), giao dịch** → RDS/Aurora; **phân tích hàng trăm TB bằng SQL** → Redshift; **cache trong RAM** → ElastiCache; **mang DB cũ lên mà không đổi schema** → dịch vụ "tương thích" (Keyspaces cho Cassandra, RDS for SQL Server cho SQL Server). Phần còn lại là các tính năng đi kèm: stream, endpoint, replica, mã hóa.
+
+#### Nhóm A: DynamoDB và NoSQL
+
+**DynamoDB Streams**
+- **Hiểu đơn giản:** "Nhật ký thay đổi" của bảng DynamoDB: mỗi lần một item được **thêm, sửa, xóa**, một bản ghi thay đổi được đưa vào stream **theo đúng thứ tự thời gian**, giữ trong **24 giờ**.
+- **Cách hoạt động:** Gắn **Lambda** đọc stream → mỗi thay đổi kích hoạt Lambda → Lambda ghi lại (vd vào S3) để làm audit/compliance.
+- **⚠️ Bẫy:** CloudTrail chỉ ghi **ai gọi API gì**, không lưu nội dung item trước/sau khi đổi. Global Tables là nhân bản bảng sang nhiều Region, không phải công cụ ghi lịch sử.
+
+**Truy cập DynamoDB từ private subnet: Gateway VPC Endpoint**
+- **Hiểu đơn giản:** "Cửa sau" cho EC2 trong VPC gọi DynamoDB (hoặc S3) **không qua internet, không cần NAT**. Tạo endpoint rồi thêm một dòng vào **route table**. **Miễn phí**.
+- **⚠️ Khác Interface Endpoint (PrivateLink):** Interface endpoint tạo **ENI có IP private** trong subnet, **tính phí** theo giờ + GB, dùng được cho hầu hết dịch vụ. S3 và DynamoDB hỗ trợ **cả hai** loại, nhưng app chạy trong VPC thì Gateway endpoint là rẻ và đơn giản nhất; Interface endpoint chỉ cần khi phải gọi từ on-premises.
+
+**Amazon Keyspaces (for Apache Cassandra)**
+- **Hiểu đơn giản:** Cassandra "do AWS chạy hộ", serverless, dùng **cùng ngôn ngữ truy vấn CQL và driver** của Cassandra → mang DB Cassandra lên **không phải đổi schema hay code**.
+- **⚠️ Bẫy:** DynamoDB cũng là NoSQL nhưng mô hình dữ liệu và API khác Cassandra, chuyển sang phải thiết kế lại.
+
+**Lambda + DynamoDB cho API key-value tải thất thường**
+- Cả hai đều **serverless**, tự scale từ 0 tới hàng nghìn request/giây, không cần dự đoán dung lượng. Đề có "key-value", "từ 0 đến N req/s", "growth unknown" → Lambda + DynamoDB.
+
+#### Nhóm B: RDS và Aurora
+
+**RDS Read Replica dạng Multi-AZ**
+- **Hiểu đơn giản:** **Read Replica** là bản sao chỉ-đọc để **chia tải đọc**. **Multi-AZ** là có bản standby ở AZ khác để **tự failover**. Có thể tạo **read replica dạng Multi-AZ**: replica đó cũng có standby riêng, nên vừa scale đọc vừa HA, bất kể DB gốc có Multi-AZ hay không.
+- **⚠️ Bẫy:** Một replica đơn lẻ (dù đặt ở AZ khác) chỉ là một instance, chết là mất. ElastiCache là lớp cache riêng, không phải "read replica".
+
+**Mã hóa RDS: không bật được sau khi tạo**
+- RDS **không cho bật encryption trên instance đang chạy**, và replica của master không mã hóa thì cũng không mã hóa được.
+- **Cách làm:** chụp **snapshot** master → **copy snapshot và bật encryption** khi copy → **restore** ra master mới đã mã hóa → tạo (cross-region) Read Replica mã hóa từ master mới.
+- **⚠️ Bẫy:** Không tạo Read Replica **trực tiếp từ snapshot** được; replica luôn tạo từ một DB instance đang chạy.
+
+**Aurora Replicas + CloudFront khi traffic tăng đột biến**
+- **Aurora Replicas** nhận bớt truy vấn đọc khỏi DB chính. **CloudFront** đặt trước ALB để cache nội dung, nhiều request được trả từ edge, không chạm tới EC2 và DB.
+- **⚠️ Bẫy:** WAF là bảo mật, Global Accelerator là tăng tốc đường đi (không cache), Transit Gateway là nối mạng; không cái nào giảm tải cho DB.
+
+#### Nhóm C: Phân tích và cache
+
+**Amazon Redshift + Redshift Spectrum**
+- **Hiểu đơn giản:** **Redshift** là data warehouse cỡ petabyte, truy vấn bằng **SQL chuẩn**, nối được với các công cụ BI. **Spectrum** cho Redshift **query thẳng file trên S3** mà không cần nạp vào bảng.
+- **Chọn khi đề có:** "hàng trăm TB / PB", "SQL BI tools", "một phần dữ liệu nằm trên S3".
+
+**ElastiCache for Redis: Redis AUTH**
+- **Hiểu đơn giản:** Bật **Redis AUTH** thì client phải gửi đúng **token (mật khẩu)** mới được chạy lệnh. Muốn dùng AUTH thì phải bật **mã hóa in-transit**.
+- **⚠️ Bẫy:** **Security group** chỉ chặn theo IP/port, không phải mật khẩu. **IAM policy** không phải là "password" của Redis. **Directory Service** là Active Directory, không liên quan.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Ghi lại mọi thay đổi item DynamoDB | DynamoDB Streams + Lambda → S3 |
+| Private subnet gọi DynamoDB/S3, không qua internet | Gateway VPC Endpoint + route table |
+| Migrate Cassandra, không đổi schema | Amazon Keyspaces |
+| Migrate SQL Server, managed | Amazon RDS for SQL Server |
+| Container không muốn quản lý server | ECS on Fargate |
+| ElastiCache Redis cần password | Redis AUTH |
+| Phân tích 500TB+ bằng SQL, có dữ liệu trên S3 | Redshift + Redshift Spectrum |
+| API key-value, tải từ 0 tới hàng trăm req/s | Lambda + DynamoDB |
+| Scale đọc + HA cho replica | Read Replica dạng Multi-AZ |
+| Replica mã hóa từ master không mã hóa | Snapshot → copy có mã hóa → master mới → replica |
+| Chịu traffic tăng đột biến (web + Aurora) | Aurora Replicas + CloudFront |
 
 ---
 
@@ -568,8 +837,8 @@
 > **Lý do:** Gateway endpoint cho phép traffic đến DynamoDB (và S3) đi qua AWS private network thay vì internet. Cấu hình route table để point đến endpoint. Đây là cách EFFICIENT nhất - không cần NAT Gateway hay internet.
 
 **Tại sao các đáp án khác sai:**
-- **A) Interface VPC endpoint với ENI** — Interface endpoints dùng cho nhiều AWS services khác, nhưng DynamoDB và S3 dùng Gateway endpoints (không có ENI, miễn phí).
-- **C) Private DynamoDB endpoint + VPN** — Không có "private DynamoDB endpoint" kiểu này, quá phức tạp.
+- **A) Interface VPC endpoint với ENI** — DynamoDB hiện cũng hỗ trợ Interface endpoint (PrivateLink), nhưng loại này tạo ENI và **tính phí** theo giờ + GB; với app chạy ngay trong VPC, Gateway endpoint làm được việc tương tự mà **miễn phí** và chỉ cần thêm route, nên đó mới là đáp án tối ưu.
+- **C) Private DynamoDB endpoint + VPN** — VPN dùng để nối mạng on-premises với VPC, không cần cho app đã nằm trong VPC; thêm VPN chỉ tốn tiền và phức tạp.
 - **D) Software VPN** — Phức tạp và không cần thiết khi có VPC endpoints.
 
 ---
@@ -595,11 +864,11 @@
 
 **Đáp án đúng: C) Redis AUTH command**
 
-> **Lý do:** Redis authentication tokens (AUTH) cho phép Redis yêu cầu token (password) trước khi client thực thi commands, cải thiện data security.
+> **Lý do:** Bật Redis AUTH (kèm mã hóa in-transit) thì ElastiCache bắt client gửi đúng **token, tức mật khẩu**, trước khi cho chạy bất kỳ lệnh nào. Đây chính xác là "yêu cầu password để truy cập".
 
 **Tại sao các đáp án khác sai:**
 - **A) AWS Directory Service** — Dùng cho managed Microsoft Active Directory, không cho Redis authentication.
-- **B) AWS IAM Policy** — IAM policies không directly authenticate Redis commands.
+- **B) AWS IAM Policy** — IAM policy chỉ quyết định ai được gọi các API quản lý ElastiCache (tạo, xóa cluster...), không đặt mật khẩu cho việc kết nối và chạy lệnh Redis.
 - **D) VPC Security Group** — Security Groups kiểm soát network access (IP/port), không phải application-level password.
 
 ---
@@ -628,8 +897,8 @@
 > **Lý do:** Lambda scale concurrent executions tự động để đáp ứng demand (từ 0 đến hàng nghìn). DynamoDB được thiết kế cho key-value storage, serverless, dễ scale. Cả hai phù hợp với traffic từ 0 đến 800+ req/s và data growth không xác định.
 
 **Tại sao các đáp án khác sai:**
-- **A) AWS Fargate** — Container orchestration, không phải serverless function. Cần cấu hình nhiều hơn.
-- **D) EC2 Auto Scaling** — Cần cấu hình, có cold start time, không tối ưu cho variable traffic.
+- **A) AWS Fargate** — Fargate chạy container không cần quản lý server, nhưng bạn vẫn phải đóng gói container và tự cấu hình số task/auto scaling; task chạy liên tục nên tốn tiền cả lúc 0 request. Lambda tự scale theo từng request và không tốn tiền khi không có request.
+- **D) EC2 Auto Scaling** — Phải tự quản lý EC2, thêm máy mới mất vài phút nên phản ứng chậm với traffic tăng vọt, và luôn phải chạy ít nhất vài máy dù không có request.
 - **E) Amazon RDS** — Relational database, không phải key-value. Khó scale tự động cho traffic biến động lớn.
 
 ---
@@ -681,14 +950,77 @@
 
 ## AWS Networking & Content Delivery
 
-> **Điểm cần nhớ:**
-> - **Direct Connect + VPN BGP** là backup cost-effective nhất cho Direct Connect (VPN active khi DX down)
-> - **Transit Gateway** để connect nhiều VPCs với Direct Connect gateway trong cùng Region
-> - **Route 53 Geolocation** cho distribution rights (chặn/cho phép theo quốc gia); **Geoproximity** cho routing theo vị trí resource
-> - **CloudFront geo restriction** là cách EASIEST để block/allow countries
-> - **AWS Global Accelerator** dùng static anycast IPs, có thể migrate IPs có sẵn; tốt cho multi-Region endpoints
-> - **AWS AppSync** là managed GraphQL service serverless
-> - **AWS Private 5G** để build private cellular network
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Phần này xoay quanh 3 chuyện: (1) **nối data center với AWS** (Direct Connect là đường truyền riêng, VPN là đường hầm mã hóa qua internet) và nối nhiều VPC với nhau; (2) **đưa user tới đúng chỗ** theo vị trí địa lý (Route 53, Global Accelerator, CloudFront); (3) **khóa cửa sau**: chỉ cho truy cập qua CloudFront, chặn theo quốc gia hoặc IP. Ngoài ra có vài dịch vụ "nhận mặt" (AppSync, Private 5G) chỉ cần nhớ định nghĩa.
+
+#### Nhóm A: Nối on-premises và nhiều VPC
+
+**Backup cho Direct Connect bằng Site-to-Site VPN**
+- **Hiểu đơn giản:** **Direct Connect (DX)** là đường cáp riêng từ data center tới AWS, ổn định nhưng lắp mất **vài tuần trở lên** và đắt. **Site-to-Site VPN** là đường hầm IPsec mã hóa chạy qua internet, dựng trong **vài phút/giờ**, rẻ.
+- **Cách hoạt động:** Chạy song song DX và VPN, cả hai quảng bá **cùng dải IP qua BGP** (giao thức các router dùng để báo cho nhau "đường nào đi tới mạng nào"). AWS mặc định **ưu tiên DX**; DX đứt thì traffic tự chuyển sang VPN.
+- **Chọn khi đề có:** "backup cho Direct Connect" + "low-cost / short-term".
+- **⚠️ Bẫy:** "VPN chạy **trên** đường Direct Connect" chỉ là cách **mã hóa** traffic DX; DX đứt thì VPN đó đứt theo, không phải backup.
+
+**Direct Connect Gateway + Transit Gateway**
+- **Hiểu đơn giản:** **Transit Gateway (TGW)** là "router trung tâm" (hub) mà mọi VPC và VPN cắm vào. **Direct Connect gateway** là điểm để các kết nối DX đi vào AWS. **Gắn DX gateway với TGW** (qua một *transit VIF*) thì mọi DX dùng chung cho mọi VPC gắn vào TGW.
+- **Chọn khi đề có:** "nhiều VPC dùng chung nhiều đường Direct Connect", "quản lý tập trung", "dễ mở rộng".
+- **⚠️ Bẫy:** VPC Peering **không bắc cầu**: traffic từ DX không thể đi xuyên qua VPC A để sang VPC B.
+
+#### Nhóm B: Đưa user tới đúng chỗ theo vị trí
+
+**AWS Global Accelerator**
+- **Hiểu đơn giản:** Cho bạn **2 IP tĩnh anycast** dùng chung toàn cầu; user được đón ở edge gần nhất rồi đi trên mạng riêng của AWS tới **endpoint gần/khỏe nhất** (NLB, ALB, EC2 ở nhiều Region).
+- **BYOIP:** Đang có sẵn IP public của riêng mình mà không muốn đổi (vì khách đã whitelist)? **Mang dải IP đó vào Global Accelerator** (tối đa 2 dải /24) rồi chọn đúng IP cũ làm IP tĩnh của accelerator.
+- **⚠️ Khác CloudFront:** Global Accelerator **không cache**, chỉ rút ngắn đường đi và cho IP cố định.
+
+**Route 53: Geolocation vs Geoproximity**
+- **Geolocation:** trả lời DNS theo **vị trí của user** (quốc gia, châu lục): user ở Pháp → luôn vào Region châu Âu. Biên giới rõ ràng nên dùng được cho **bản quyền phân phối nội dung (distribution rights)**, bản địa hóa.
+- **Geoproximity:** trả lời theo **khoảng cách giữa user và resource**, có **bias** để nới rộng/thu hẹp vùng phục vụ của từng resource. Ranh giới là khoảng cách, không bám biên giới quốc gia.
+- **Mẹo nhớ:** "theo **quốc gia** / luật / bản quyền" → Geolocation; "dịch chuyển bớt traffic sang resource khác theo khoảng cách" → Geoproximity.
+
+**CloudFront cho website tĩnh và chặn theo quốc gia**
+- **Hiểu đơn giản:** CloudFront là CDN, **cache nội dung ở hàng trăm edge location** gần user. Website tĩnh trên S3 + nhiều người xem toàn cầu → đặt CloudFront trước S3.
+- **Geo restriction:** bật trên distribution để **cho phép (allowlist) hoặc chặn (blocklist) theo quốc gia**. Không phải viết rule hay duy trì danh sách IP → cách **dễ nhất** để chặn nước.
+- **CloudFront Functions:** đoạn JavaScript nhẹ chạy ở edge trên mỗi request, rẻ (khoảng 1/6 Lambda@Edge), hợp để rewrite/redirect URL theo vị trí user.
+
+#### Nhóm C: Khóa cửa sau, chỉ cho vào qua CloudFront
+
+**Bảo vệ origin S3: OAI / OAC + bucket policy**
+- **Hiểu đơn giản:** Cho CloudFront một "danh tính" riêng (**OAI**, bản mới hơn là **OAC: Origin Access Control**, AWS khuyên dùng OAC), rồi viết bucket policy **chỉ cho danh tính đó đọc**. User không đọc thẳng S3 được, buộc phải đi qua CloudFront.
+- **Muốn giới hạn IP cho nội dung qua CloudFront:** gắn **AWS WAF web ACL** có rule IP vào **CloudFront distribution**. WAF **không gắn được vào S3 bucket**, và CloudFront **không có security group**.
+
+**Bảo vệ origin ALB/ELB (OAI không dùng được cho ELB)**
+- Cho security group của load balancer **chỉ nhận traffic từ dải IP của CloudFront**. Cách cũ: Lambda nghe SNS thông báo của AWS mỗi khi dải IP thay đổi rồi tự cập nhật security group. Cách mới gọn hơn: dùng **AWS-managed prefix list của CloudFront** trong security group (AWS tự cập nhật).
+- Có thể thêm: CloudFront gửi kèm một **custom header bí mật**, ALB chỉ chấp nhận request có header đó.
+
+#### Nhóm D: Dịch vụ "nhận mặt"
+
+**AWS AppSync**
+- **Hiểu đơn giản:** Dịch vụ **GraphQL API** được quản lý, serverless (kèm real-time Pub/Sub). Một endpoint GraphQL duy nhất gom dữ liệu từ DynamoDB, Lambda, HTTP... **Chọn khi đề có:** "GraphQL".
+- **⚠️ Khác API Gateway:** API Gateway làm REST, HTTP và WebSocket API, không phải dịch vụ GraphQL.
+
+**AWS Private 5G vs Wavelength vs Outposts**
+- **Private 5G:** dựng **mạng di động (cellular) riêng** của bạn, AWS cung cấp phần cứng và phần mềm.
+- **Wavelength:** đặt compute của AWS **bên trong mạng 5G của nhà mạng** để app trên điện thoại có độ trễ cực thấp; không phải mạng riêng của bạn.
+- **Outposts:** đặt **rack máy chủ AWS** trong data center của bạn.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Backup rẻ, ngắn hạn cho Direct Connect | Site-to-Site VPN cùng BGP prefix |
+| Nhiều VPC dùng chung nhiều đường DX | DX gateway gắn với Transit Gateway |
+| Giữ IP public cũ, route tới endpoint gần nhất | Global Accelerator + BYOIP |
+| Chặn/cho phép theo quốc gia, dễ nhất | CloudFront geo restriction |
+| User ở vùng X phải vào Region Y (bản quyền) | Route 53 Geolocation |
+| Website tĩnh S3, nhiều người xem toàn cầu | CloudFront + S3 origin |
+| Rewrite/redirect URL mỗi request, rẻ, nhanh | CloudFront Functions |
+| Không cho bypass CloudFront vào thẳng S3 | OAC/OAI + bucket policy |
+| Không cho bypass CloudFront vào thẳng ALB | Security group chỉ nhận IP CloudFront (prefix list) |
+| Giới hạn IP cho nội dung qua CloudFront | WAF web ACL gắn vào CloudFront |
+| GraphQL API serverless | AWS AppSync |
+| Mạng di động (cellular) riêng | AWS Private 5G |
 
 ---
 
@@ -698,12 +1030,12 @@
 
 **Đáp án đúng: B) IPSec VPN connection với cùng BGP prefix**
 
-> **Lý do:** Với option này, cả Direct Connect và IPSec VPN đều active và advertised qua BGP. Direct Connect luôn được ưu tiên (lower BGP preference cho VPN). Khi DX không available, VPN tự động takeover. Đây là giải pháp rẻ nhất và ngắn hạn nhất.
+> **Lý do:** Đề cần backup **rẻ** và **dựng nhanh, dùng ngắn hạn**. Site-to-Site VPN chạy qua internet, tạo trong vài phút/giờ, chi phí thấp. Cho cả DX và VPN cùng quảng bá **cùng dải IP qua BGP**: AWS mặc định ưu tiên đường Direct Connect, nên bình thường traffic đi DX; khi DX đứt thì route qua DX biến mất và traffic tự chuyển sang VPN.
 
 **Tại sao các đáp án khác sai:**
-- **A) Second Direct Connect** — Đắt nhất, thời gian provision dài (thường > 1 tháng).
-- **C) Transit Gateway + VPN backup** — Thêm Transit Gateway tăng chi phí và phức tạp.
-- **D) IPSec VPN over Direct Connect link** — Đây là MACsec encryption over DX, không phải backup solution.
+- **A) Second Direct Connect** — Đắt nhất, và lắp một đường DX mới mất vài tuần trở lên, không phải giải pháp "low-cost, short-term".
+- **C) Transit Gateway + VPN backup** — Bản chất backup vẫn là VPN, thêm Transit Gateway chỉ tốn thêm phí theo giờ và phức tạp hơn mà không cần thiết.
+- **D) IPSec VPN over Direct Connect link** — VPN chạy **trên chính đường DX** chỉ dùng để **mã hóa** traffic DX; DX đứt thì VPN này cũng đứt theo, nên không phải đường dự phòng.
 
 ---
 
@@ -713,12 +1045,12 @@
 
 **Đáp án đúng: A) Associate Direct Connect gateway với Transit Gateway**
 
-> **Lý do:** Transit Gateway cho phép quản lý single connection cho nhiều VPCs hoặc VPNs trong cùng Region bằng cách associate Direct Connect gateway với Transit Gateway.
+> **Lý do:** Transit Gateway là "router trung tâm": gắn cả 3 VPC vào TGW, rồi **associate DX gateway với TGW** (qua transit VIF trên các đường DX). Khi đó cả 2 đường Direct Connect đều dùng chung cho mọi VPC gắn vào TGW, quản lý ở một chỗ, thêm VPC mới chỉ cần gắn vào TGW.
 
 **Tại sao các đáp án khác sai:**
-- **B) Associate DX gateway với virtual private gateway trong mỗi VPC** — VPC peering không cần thiết; cách này không scale tốt.
-- **C) VPC peering + route entries** — VPC peering không transitive, phức tạp với 3+ VPCs.
-- **D) Transit virtual interface đến mỗi VPC** — Không đúng cấu hình; transit VIF connect DX gateway với Transit Gateway.
+- **B) Associate DX gateway với virtual private gateway trong mỗi VPC** — Về kỹ thuật cách này cũng chạy được (một DX gateway gắn được VGW của nhiều VPC), nhưng phải quản lý một VGW riêng cho từng VPC và các VPC không đi được sang nhau qua đó; đề muốn mô hình tập trung, dễ mở rộng nên TGW là đáp án tốt nhất.
+- **C) VPC peering + route entries** — VPC peering không bắc cầu (transitive): traffic từ DX đi vào VPC A không thể đi tiếp sang VPC B qua peering.
+- **D) Transit virtual interface đến mỗi VPC** — Transit VIF không nối thẳng tới VPC; nó nối DX tới DX gateway để DX gateway gắn với Transit Gateway.
 
 ---
 
@@ -761,7 +1093,7 @@
 > **Lý do:** Geolocation routing cho phép chọn resources serve traffic dựa trên geographic location của users. Có thể dùng geolocation routing để hạn chế distribution của content chỉ đến locations có distribution rights.
 
 **Tại sao các đáp án khác sai:**
-- **B) Geoproximity routing** — Route traffic dựa trên vị trí resources, không phải để enforce distribution rights theo địa lý.
+- **B) Geoproximity routing** — Route theo **khoảng cách** giữa user và resource (có thể chỉnh bias), ranh giới không bám theo biên giới quốc gia; user ở sát biên giới có thể bị đưa sang Region của nước khác, nên không đảm bảo được distribution rights.
 - **C) CloudFront + WAF** — WAF bảo vệ web exploits, không hỗ trợ directing users đến different content theo geography.
 - **D) ALB multi-Region routing** — Không có tính năng multi-Region routing trên ALB.
 
@@ -800,12 +1132,12 @@
 
 **Đáp án đúng: D) VPC Security Group cho ELB + Lambda tự động update CloudFront IP ranges**
 
-> **Lý do:** Cách duy nhất là dùng Security Group cho ELB chỉ allow internal service IP ranges của CloudFront. Vì IPs này thay đổi theo thời gian, dùng Lambda để tự động update khi AWS issue SNS topic update khi addresses thay đổi.
+> **Lý do:** Muốn user không vào thẳng ELB thì ELB chỉ được nhận traffic **đến từ CloudFront**. Trong các đáp án, cách làm được là: security group của ELB chỉ allow **dải IP mà CloudFront dùng để gọi về origin**. Dải IP này thay đổi theo thời gian; AWS gửi thông báo qua một SNS topic mỗi khi đổi, nên dùng Lambda subscribe topic đó để tự cập nhật security group. (Hiện nay có cách gọn hơn: dùng **AWS-managed prefix list của CloudFront** trong security group, AWS tự cập nhật nên không cần Lambda; hoặc cho CloudFront gửi custom header bí mật và ALB chỉ nhận request có header đó.)
 
 **Tại sao các đáp án khác sai:**
-- **A) Origin Access Identity (OAI)** — OAI restrict access đến S3, không restrict ELB.
-- **B) Signed URLs/cookies** — Limit access đến files nhưng không ngăn bypass CloudFront để access ELB trực tiếp.
-- **C) Network ACL** — Không recommended, và không tự động update CloudFront IPs.
+- **A) Origin Access Identity (OAI)** — OAI chỉ dùng cho origin là **S3 bucket**, không áp dụng được cho ELB.
+- **B) Signed URLs/cookies** — Chỉ kiểm soát **ai** được xem nội dung qua CloudFront; ELB vẫn mở public, user gọi thẳng địa chỉ ELB là bỏ qua được CloudFront.
+- **C) Network ACL** — NACL giới hạn số rule rất ít, không chứa nổi danh sách dải IP dài của CloudFront, và không tự cập nhật khi dải IP thay đổi.
 
 ---
 
@@ -845,7 +1177,7 @@
 
 **Đáp án đúng: A) OAI + bucket policy chỉ OAI đọc được + D) AWS WAF web ACL với IP restrictions gắn vào CloudFront**
 
-> **Lý do:** OAI ngăn users bypass CloudFront để access S3 trực tiếp. Bucket policy chỉ cho OAI đọc. WAF web ACL với IP restrictions gắn vào CloudFront distribution để control access ở CloudFront layer.
+> **Lý do:** Cần chặn 2 lối: (1) **vào thẳng S3**: tạo OAI cho CloudFront và viết bucket policy chỉ cho OAI đọc, nên mọi request phải đi qua CloudFront; (2) **qua CloudFront nhưng từ IP không được phép**: gắn WAF web ACL có rule IP vào CloudFront distribution. (Hiện nay AWS khuyên dùng **OAC**, bản thay thế mới của OAI; trên đề thi cũ vẫn thấy OAI.)
 
 **Tại sao các đáp án khác sai:**
 - **B) OAI + presigned URLs cho OAI** — Presigned URLs không thể limit access đến OAI.
@@ -856,12 +1188,46 @@
 
 ## AWS Security, Identity, & Compliance
 
-> **Điểm cần nhớ:**
-> - **Security Group** reference từ security group khác (không phải IP) khi instances thay đổi liên tục
-> - **S3 Access Points** + **SCPs trong AWS Organizations** để quản lý access granular cho nhiều teams
-> - **AWS WAF rate-based rules** để chống DDoS; gắn vào ALB
-> - **AWS WAF IP match condition** để block specific malicious IPs
-> - **OAI (Origin Access Identity)** để protect S3 content qua CloudFront
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Có 2 tầng "lọc" cần phân biệt: **tầng mạng trong VPC** (Security Group, NACL: lọc theo IP, port) và **tầng ứng dụng web** (AWS WAF: đọc được nội dung request HTTP, đếm tốc độ request, chặn IP ngay tại CloudFront/ALB). Thêm vào đó là **quyền truy cập dữ liệu** (S3 Access Points, SCP). Hầu hết câu hỏi chỉ cần chọn đúng tầng cho đúng việc.
+
+#### Nhóm A: Lọc traffic trong VPC
+
+**Security Group tham chiếu Security Group**
+- **Hiểu đơn giản:** Security Group (SG) là "tường lửa gắn trên từng máy", **chỉ có rule allow**, stateful (cho chiều vào thì chiều trả về tự được phép). Trong rule, nguồn có thể là **một SG khác** thay vì dải IP.
+- **Ví von:** Thay vì ghi danh sách tên từng nhân viên được vào phòng server (IP thay đổi liên tục), bạn ghi "ai đeo thẻ phòng App thì được vào". Nhân viên mới nhận thẻ là tự vào được.
+- **Chọn khi đề có:** "chỉ cho tier A gọi tier B", "instance launch/terminate liên tục (Auto Scaling)" → inbound rule của SG database chọn nguồn là **SG của application tier**.
+- **⚠️ Khác NACL:** NACL gắn ở **subnet**, có cả allow và deny, stateless, chỉ lọc theo dải IP; không "biết" máy nào thuộc tier nào.
+
+#### Nhóm B: Bảo vệ ứng dụng web bằng AWS WAF
+
+**AWS WAF (Web Application Firewall)**
+- **Hiểu đơn giản:** Tường lửa tầng HTTP gắn vào **CloudFront, ALB, API Gateway, AppSync**... (không gắn được vào S3, EC2 hay NLB). Bạn tạo **web ACL** gồm các rule: chặn SQL injection, chặn IP, chặn theo quốc gia, giới hạn tốc độ.
+- **Rate-based rule:** đếm số request **của mỗi IP** trong một khoảng thời gian (mặc định 5 phút); IP nào vượt ngưỡng thì **tự động bị chặn** tới khi giảm xuống. Đây là cách giảm tác động **DDoS tầng ứng dụng (HTTP flood)**.
+- **IP set match:** danh sách IP/dải IP để **chặn hoặc cho phép**. Có một IP độc hại cụ thể → thêm vào IP set trong WAF đang dùng.
+- **⚠️ Bẫy:** Khi app nằm sau CloudFront/ALB, NACL và SG của EC2 chỉ thấy IP của CloudFront/ALB, **không thấy IP thật của client**, nên không chặn được IP độc hại ở đó. Phải chặn ở WAF. Ngoài ra SG không có rule deny.
+- **Mẹo nhớ:** DDoS tầng mạng (layer 3/4) đã có **AWS Shield Standard** bảo vệ miễn phí, tự động.
+
+#### Nhóm C: Quyền truy cập dữ liệu S3
+
+**S3 Access Points (+ SCP)**
+- **Hiểu đơn giản:** Thay vì nhồi quyền của 20 team vào **một** bucket policy khổng lồ, tạo **mỗi team một access point** (một "cổng vào" riêng có tên và policy riêng) trỏ vào cùng bucket. Mỗi team chỉ thấy và làm được đúng phần của mình.
+- **SCP (Service Control Policy)** trong AWS Organizations đặt **giới hạn quyền tối đa cho cả account**: dù IAM trong account cho phép, SCP cấm thì vẫn bị cấm.
+- **Chọn khi đề có:** "nhiều team/account cần quyền khác nhau trên cùng bucket", "least privilege", "đơn giản để quản lý".
+
+**OAI / OAC cho S3 sau CloudFront**
+- Cho CloudFront một danh tính riêng và bucket policy chỉ cho danh tính đó đọc, để user không vào thẳng S3 được. **OAC** là bản mới AWS khuyên dùng, **OAI** là bản cũ (xem thêm phần Networking).
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| DB chỉ nhận traffic từ app tier, instance thay đổi liên tục | SG của DB tham chiếu SG của app |
+| 20 team cần quyền khác nhau trên 1 bucket | S3 Access Points (+ SCP) |
+| Giảm tác động DDoS trên ALB | WAF rate-based rule gắn vào ALB |
+| Chặn một IP độc hại khi đã có WAF | Thêm IP set match vào WAF |
+| Không cho bypass CloudFront vào thẳng S3 | OAC / OAI + bucket policy |
 
 ---
 
@@ -901,10 +1267,10 @@
 
 **Đáp án đúng: A) AWS WAF ACL với rate-based rules gắn vào ALB**
 
-> **Lý do:** Rate-based rule track tốc độ requests cho mỗi originating IP và block IPs có rate vượt quá limit (per 5-minute window). Đây là cách hiệu quả nhất để chặn DDoS attacks tự động.
+> **Lý do:** Rate-based rule đếm số request của **mỗi IP nguồn** trong một khoảng thời gian (mặc định 5 phút) và **tự động chặn** IP vượt ngưỡng. Gắn web ACL này vào ALB là cách được quản lý sẵn, không cần code, để giảm tác động của DDoS tầng HTTP.
 
 **Tại sao các đáp án khác sai:**
-- **B) Custom Lambda monitors + modifies NACL** — Không có mô tả Lambda monitor traffic như thế nào. NACL có deny rules nhưng không real-time.
+- **B) Custom Lambda monitors + modifies NACL** — Phải tự viết và vận hành Lambda giám sát traffic; NACL có rất ít rule nên không chặn nổi hàng loạt IP tấn công; phản ứng chậm hơn WAF vốn chặn ngay trên từng request.
 - **C) VPC Flow Logs + Athena** — Athena không thể block DDoS attacks, chỉ analyze logs.
 - **D) ALB access logs + CloudWatch + Lambda** — Access logs xuất ra S3, không phải CloudWatch. Security groups không support deny rules cho specific IPs.
 
@@ -920,18 +1286,42 @@
 
 **Tại sao các đáp án khác sai:**
 - **A) Modify NACL trên CloudFront** — CloudFront không có NACL, đây là VPC concept.
-- **C) NACL cho EC2 instances** — Cách này kém hiệu quả và phức tạp hơn dùng WAF đang có sẵn.
-- **D) Security group cho EC2** — Security groups không support deny rules cho specific IPs từ internet.
+- **C) NACL cho EC2 instances** — Request đi qua CloudFront rồi ALB mới tới EC2, nên ở subnet của EC2, IP nguồn là IP của ALB chứ không phải IP thật của kẻ tấn công; NACL ở đây không chặn được IP đó.
+- **D) Security group cho EC2** — Security group chỉ có rule allow, không có rule deny; và cũng chỉ thấy IP của ALB, không thấy IP thật của client.
 
 ---
 
 ## AWS Cloud Architecture & Design
 
-> **Điểm cần nhớ:**
-> - **Backup and restore**: RPO/RTO cao, chi phí thấp nhất
-> - **Pilot light**: Core services replicated, phần còn lại tắt; RTO vài phút đến hàng giờ
-> - **Warm standby**: Scaled-down but fully functional; RTO vài phút
-> - **Multi-site (Hot)**: Full production ở cả hai site; RTO gần zero, chi phí cao nhất
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Disaster Recovery (DR) là kế hoạch "nếu cả Region/data center sập thì làm sao chạy lại". Hai thước đo: **RTO** (Recovery Time Objective: mất **bao lâu** để chạy lại) và **RPO** (Recovery Point Objective: chấp nhận **mất bao nhiêu dữ liệu**, tính bằng thời gian). 4 chiến lược xếp theo thứ tự: càng chuẩn bị sẵn nhiều ở site DR thì càng **phục hồi nhanh** nhưng càng **đắt**.
+
+**Backup and restore**
+- **Hiểu đơn giản:** Chỉ cất **bản backup** (snapshot, AMI, dữ liệu trên S3) ở site DR, **không có gì đang chạy**. Thảm họa xảy ra mới dựng hạ tầng và restore.
+- RTO/RPO **cao** (hàng giờ), chi phí **thấp nhất**.
+
+**Pilot light**
+- **Hiểu đơn giản:** Chỉ **phần lõi** (thường là database, được đồng bộ dữ liệu liên tục) luôn chạy ở site DR; các phần khác (app server...) **tắt sẵn**, khi có sự cố mới bật lên và scale.
+- **Ví von:** Ngọn lửa mồi của bếp gas: chỉ cháy nhỏ, cần thì vặn to lên ngay.
+- RTO cỡ hàng chục phút (có thể tới vài giờ). **Chọn khi đề có:** "chỉ **core services** được replicate", "phần còn lại tắt".
+
+**Warm standby**
+- **Hiểu đơn giản:** **Toàn bộ hệ thống** đã chạy ở site DR nhưng **thu nhỏ** (ít máy, máy nhỏ), xử lý được request ngay; sự cố thì chỉ cần scale lên.
+- RTO **vài phút**. **⚠️ Khác Pilot light:** warm standby là **mọi thành phần đều đang chạy** (bản nhỏ), pilot light thì chỉ phần lõi chạy.
+
+**Multi-site (Hot standby / active-active)**
+- **Hiểu đơn giản:** **Hai bản production đầy đủ** chạy song song ở hai nơi, cùng phục vụ user.
+- RTO **gần bằng 0**, chi phí **cao nhất**.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Rẻ nhất, chấp nhận RTO hàng giờ | Backup and restore |
+| Chỉ core services replicate, phần còn lại tắt | Pilot light |
+| Hệ thống đầy đủ nhưng thu nhỏ, luôn chạy | Warm standby |
+| RTO gần 0, chạy song song cả hai nơi | Multi-site (active-active) |
 
 ---
 
@@ -952,10 +1342,30 @@
 
 ## AWS Machine Learning
 
-> **Điểm cần nhớ:**
-> - **Amazon SageMaker** để build, train, deploy machine learning models (managed service)
-> - **AWS Data Exchange** để access third-party datasets
-> - **AWS DataSync** là data TRANSFER service, không phải data marketplace
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Làm một ứng dụng ML cần 2 thứ: **chỗ để build/train/deploy model** và **dữ liệu**. Đề hay bắt bẫy bằng các dịch vụ tên na ná nhau ("Data Exchange" và "DataSync"), hoặc bằng phương án tự dựng trên EC2 khi đề đòi "managed".
+
+**Amazon SageMaker**
+- **Hiểu đơn giản:** "Xưởng ML trọn gói" được quản lý: notebook để viết code, chạy **train** trên cụm máy do AWS tự bật/tắt, rồi **deploy** model thành endpoint gọi được qua API. Không phải tự cài và quản lý server.
+- **Chọn khi đề có:** "build, train, deploy model", "managed ML".
+- **⚠️ Bẫy:** **AMI cài sẵn TensorFlow (Deep Learning AMI)** chỉ là ảnh máy EC2 có sẵn thư viện; bạn vẫn phải tự quản lý EC2, không phải managed service.
+
+**AWS Data Exchange**
+- **Hiểu đơn giản:** "Chợ dữ liệu": nơi **tìm, đăng ký (subscribe) và dùng dataset của bên thứ ba** (dữ liệu thời tiết, tài chính, y tế...) ngay trên AWS.
+- **Chọn khi đề có:** "**third-party data**", "dữ liệu từ nhà cung cấp bên ngoài".
+
+**AWS DataSync (để loại trừ)**
+- **Hiểu đơn giản:** Công cụ **chép dữ liệu của chính bạn** từ chỗ này sang chỗ khác (on-premises ↔ S3/EFS/FSx). Nó **không cung cấp** dữ liệu của bên thứ ba.
+- **Mẹo nhớ:** Data**Exchange** = **trao đổi/mua** dữ liệu; Data**Sync** = **đồng bộ/chép** dữ liệu.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Build/train/deploy model, managed | Amazon SageMaker |
+| Cần dataset của bên thứ ba | AWS Data Exchange |
+| Chép dữ liệu của mình lên AWS | AWS DataSync |
 
 ---
 
@@ -976,10 +1386,32 @@
 
 ## AWS Management & Governance
 
-> **Điểm cần nhớ:**
-> - **AWS Control Tower** tự động setup landing zone dùng best practices blueprints cho identity, federated access, account structure
-> - **AWS License Manager** quản lý software licenses từ Microsoft, SAP, Oracle, IBM across AWS và on-premises
-> - **AWS Organizations** với SCPs kiểm soát quyền ở account level
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Công ty lớn thường không dùng một account AWS mà dùng **nhiều account** (mỗi phòng ban/môi trường một account) để tách quyền và chi phí. AWS Organizations là "cái khung" gom các account lại; Control Tower là "bộ dựng sẵn" trên khung đó theo best practice. Ngoài ra có dịch vụ quản lý **license phần mềm** cho môi trường hybrid.
+
+**AWS Organizations + SCP**
+- **Hiểu đơn giản:** Gom nhiều account vào một tổ chức, chia thành các **OU** (Organizational Unit, như "thư mục" chứa account), gộp hóa đơn. **SCP** (Service Control Policy) đặt **giới hạn quyền tối đa** cho cả account/OU: IAM trong account cho phép mà SCP cấm thì vẫn bị cấm.
+- **Chuyển account sang tổ chức khác:** account **rời** tổ chức cũ (hoặc bị management account cũ gỡ ra) rồi **chấp nhận lời mời** của tổ chức mới, làm qua console/CLI/API của Organizations. Tài nguyên trong account giữ nguyên, không phải tạo account mới.
+
+**AWS Control Tower (Landing Zone)**
+- **Hiểu đơn giản:** Dựng **tự động** một môi trường nhiều account theo best practice của AWS, gọi là **landing zone**: tạo sẵn Organizations, các account dùng chung (log, audit), đăng nhập tập trung (identity, federated access), và **guardrails/controls** (các luật bảo mật áp sẵn bằng SCP và AWS Config).
+- **Account Factory:** tạo account mới cho phòng ban theo khuôn mẫu, đã gắn sẵn guardrails.
+- **Chọn khi đề có:** "nhiều phòng ban / nhiều account", "setup nhanh theo best practice", "governance", "least privilege cho từng team".
+- **⚠️ Bẫy:** "Landing zone" là khái niệm của **Control Tower**. Tự ghép Organizations + SCP + CloudFormation cũng làm được nhưng phải tự dựng, tốn công hơn.
+
+**AWS License Manager**
+- **Hiểu đơn giản:** Theo dõi và kiểm soát **license phần mềm** (Microsoft, Oracle, SAP, IBM...) đang dùng **trên AWS lẫn on-premises**, đặt luật để không dùng vượt số license đã mua.
+- **⚠️ Bẫy:** Secrets Manager (cất mật khẩu), KMS (khóa mã hóa), S3 Object Lock (chống xóa dữ liệu) đều không liên quan tới license.
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Nhiều phòng ban, mỗi bên một account, setup theo best practice | AWS Control Tower (landing zone) |
+| Giới hạn quyền tối đa cho cả account | SCP trong AWS Organizations |
+| Chuyển account sang Organization khác | Organizations: rời tổ chức cũ → nhận lời mời tổ chức mới |
+| Quản lý license phần mềm, hybrid | AWS License Manager |
 
 ---
 
@@ -1015,11 +1447,41 @@
 
 ## AWS Migration & Transfer
 
-> **Điểm cần nhớ:**
-> - **SCT + Snowball Edge + DMS** để migrate large databases khi limited bandwidth: SCT extract -> Snowball -> S3 -> DMS migrate
-> - **Snowball** khi data quá lớn cho internet; kết hợp **VPN** cho kết nối ngắn hạn trong khi chờ Direct Connect (thường > 1 tháng)
-> - **AWS DataSync** cho SMB/NFS on-premises to S3/EFS qua network; **Snowball** khi offline
-> - **AWS Organizations console** để migrate accounts giữa Organizations (không cần tạo account mới)
+### Điểm cần nhớ
+
+> **Bức tranh chung:** Câu hỏi migration gần như luôn là bài toán **"bao nhiêu dữ liệu, đường truyền nhanh cỡ nào, có bao nhiêu thời gian"**. Dữ liệu quá lớn so với băng thông → **chở bằng thiết bị vật lý** (Snowball). Băng thông đủ → **chép qua mạng** (DataSync cho file, DMS cho database). Cần kết nối riêng gấp → **VPN ngay**, Direct Connect thì phải chờ lắp.
+
+**AWS Snowball Edge**
+- **Hiểu đơn giản:** AWS gửi tới một **thiết bị lưu trữ cứng cáp**; bạn chép dữ liệu vào tại chỗ, gửi trả AWS, AWS nạp dữ liệu vào **S3**. Không tốn băng thông internet.
+- **Chọn khi đề có:** "hàng chục TB trở lên", "băng thông hạn chế", "chép qua mạng mất quá lâu".
+
+**SCT + Snowball Edge + DMS (migrate database lớn)**
+- **SCT** (Schema Conversion Tool): chuyển đổi schema giữa các loại DB, và có **data extraction agent** để **trích dữ liệu ra** khỏi DB nguồn.
+- **DMS** (Database Migration Service): **nạp dữ liệu vào DB đích** (và có thể đồng bộ tiếp các thay đổi).
+- **Quy trình:** SCT trích dữ liệu → chép vào Snowball Edge → gửi về AWS → dữ liệu vào S3 → DMS nạp từ S3 vào DB đích (vd DynamoDB).
+- **⚠️ Bẫy:** Bước **trích dữ liệu** là việc của **SCT**, không phải DMS.
+
+**Direct Connect vs VPN khi cần kết nối gấp**
+- **Direct Connect:** đường truyền riêng, ổn định, nhưng lắp đặt thường **mất hơn 1 tháng**.
+- **Site-to-Site VPN:** dựng trong vài phút/giờ qua internet, có mã hóa.
+- **Pattern hay gặp:** cần chuyển nhiều TB trong 1 tháng + cần kết nối riêng an toàn → **Snowball** chở dữ liệu, **VPN** dùng ngay, **đặt Direct Connect** để dùng lâu dài khi lắp xong.
+
+**AWS DataSync**
+- **Hiểu đơn giản:** Chép dữ liệu **online** tự động từ file share **NFS/SMB** (kể cả Windows file server) lên S3, EFS, FSx; chạy qua internet hoặc **Direct Connect**; có lịch, kiểm tra dữ liệu, tối ưu băng thông.
+- **⚠️ Khác Snowball:** DataSync đi **qua mạng**, Snowball là **chở thiết bị** (offline). Đề có "tự động hóa qua Direct Connect" → DataSync.
+
+**Chuyển AWS account sang Organization khác**
+- Không cần tạo account mới hay di chuyển tài nguyên: account rời tổ chức cũ rồi nhận lời mời của tổ chức mới, làm ngay trong **AWS Organizations** (console, CLI hoặc API).
+
+#### 🔑 Đọc đề → chọn gì
+
+| Từ khóa trong đề | Chọn |
+|---|---|
+| Database rất lớn, băng thông hạn chế, vài tuần | SCT (trích) + Snowball Edge + DMS (nạp) |
+| Nhiều TB trong 1 tháng + cần kết nối riêng ngay | Snowball + VPN, đặt Direct Connect sau |
+| File share SMB/NFS lên S3 qua mạng, tự động | AWS DataSync |
+| Dữ liệu quá lớn cho đường truyền | Snowball Edge |
+| Chuyển account sang Organization khác | AWS Organizations (rời → nhận lời mời) |
 
 ---
 
@@ -1074,7 +1536,7 @@
 
 **Đáp án đúng: D) Migrate account dùng AWS Organizations console**
 
-> **Lý do:** Accounts có thể migrate giữa organizations. Cần root hoặc IAM access đến cả member và master accounts. Resources vẫn dưới control của migrated account.
+> **Lý do:** Một account AWS có thể chuyển thẳng sang Organization khác mà không phải tạo lại: account đó **rời tổ chức cũ** (hoặc được management account cũ gỡ ra), sau đó management account của **tổ chức mới gửi lời mời** và account **chấp nhận**. Cần quyền root hoặc IAM phù hợp trên account được chuyển và các management account. Mọi tài nguyên vẫn nằm nguyên trong account đó, không phải di chuyển gì.
 
 **Tại sao các đáp án khác sai:**
 - **A) Tạo new account + migrate resources** — Không cần tạo account mới, có thể migrate account hiện tại trực tiếp.
@@ -1105,10 +1567,10 @@
 |---|---|---|---|
 | Amazon SQS Standard | Proprietary | Best-effort | Decoupling, async processing |
 | Amazon SQS FIFO | Proprietary | Guaranteed | Ordered processing, 3000 msg/s with batching |
-| Amazon SNS | Proprietary | Không | Pub/Sub, fan-out, trigger Lambda |
+| Amazon SNS | Proprietary | Không (SNS FIFO topic: có) | Pub/Sub, fan-out, trigger Lambda |
 | Amazon MQ | MQTT, AMQP, STOMP, JMS | Depends | Migrate existing message broker (no rewrite) |
 | Kinesis Data Streams | AWS | Per shard/partition | Real-time streaming, ordered per partition key |
-| Kinesis Firehose | AWS | N/A | Load streaming data to S3/Redshift/Elasticsearch |
+| Kinesis Firehose | AWS | N/A | Load streaming data to S3/Redshift/OpenSearch |
 
 ---
 
@@ -1189,6 +1651,6 @@
 | Latency | Route to lowest latency region |
 | Failover | Active-passive DR |
 | Geolocation | Route based on user location / distribution rights |
-| Geoproximity | Route based on resource location, bias adjustment |
+| Geoproximity | Route based on user + resource location (distance), bias adjustment |
 | Multivalue Answer | Simple load balancing with health checks |
 | IP-based | Route based on client IP CIDR |
